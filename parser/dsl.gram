@@ -1,0 +1,612 @@
+// The deejay pipeline DSL, as a Grammatik specification.
+//
+// Ported from `grammar.pegjs`. The Peggy grammar is scannerless, which let it be
+// context-sensitive everywhere; a lexer has to make those decisions up front, so
+// the notes below record the ones that were not obvious.
+//
+// Newlines are tokens, not whitespace. They delimit operations (`map a` ⏎
+// `map b`) but mean nothing inside an expression, so every rule that spans lines
+// consumes `many(Newline)` explicitly. Making the lexer skip them inside
+// brackets would have been terser and is wrong: a fork body is a *document*
+// inside parentheses, where newlines delimit again.
+//
+// No memoization. The Peggy parser is generated with `--cache` and needs it:
+// without the cache it did not finish a pass over the 40-script corpus in two
+// minutes, against 44 ms with it. This grammar is LL(1) with FIRST-set dispatch,
+// so it barely backtracks, and there is nothing for a memo table to save — turned
+// on, it is 4.8x slower (1.7 ms -> 8.1 ms), which is the per-rule Map write and
+// nothing else. Measured, not assumed; `corpus/bench.js` re-runs it.
+//
+// Member paths are lexed whole-segment (`.wind`, `.0`, `.^`) rather than as a
+// dot plus an identifier. That is what keeps `@.data.0.s` from lexing its `0.`
+// as the number `0.`, which the scannerless grammar avoided by only trying
+// numbers where numbers were possible.
+
+grammar DeejayDsl;
+start Document;
+
+// -- trivia ------------------------------------------------------------------
+
+token LineComment pattern "//[^\\n]*" skip mode default mode interp;
+token BlockComment pattern "/\\*[\\s\\S]*?\\*/" skip mode default mode interp;
+token Space pattern "[ \\t\\r]+" skip mode default mode interp;
+
+// Significant: both forms of operation delimiter.
+token Newline pattern "\\n" mode default mode interp;
+token Semi literal ";";
+
+// -- literals ----------------------------------------------------------------
+
+token DoubleString pattern "\"(?:\\\\\"|[^\"])*\"" mode default mode interp;
+token SingleString pattern "'(?:\\\\'|[^'])*'" mode default mode interp;
+
+// A duration: a number glued to a unit. Ahead of Number, and ahead of Word,
+// which would otherwise swallow `30s` whole.
+token Time pattern "(?:[0-9]*\\.)?[0-9]+(?:ms|s|m|h|d|w|y)(?![A-Za-z0-9_^-])" mode default mode interp;
+
+// `.5` only where a path segment could not be: the lookbehind is what stops
+// `@.a.5` and `@.1` from reading their `.5`/`.1` as a number. `@` and `$` are in
+// the exclusion for exactly that reason — a root followed by a numeric segment.
+token Number pattern "(?<![A-Za-z0-9_^\\]\\)@$])\\.[0-9]+(?:[eE]-?[0-9]+)?|[0-9]+\\.[0-9]+(?:[eE]-?[0-9]+)?|[0-9]+\\.(?![A-Za-z0-9_^])|[0-9]+(?:[eE]-?[0-9]+)?" mode default mode interp;
+
+// Template strings are their own mode: their contents are mostly literal text,
+// and their interpolations are ordinary expressions. `@{` and `${` accept a
+// member path, `{` a whole expression.
+token Backtick literal "`" mode default mode interp pushMode template;
+token TemplateEnd literal "`" mode template popMode;
+token TemplateAt literal "@{" mode template pushMode interp;
+token TemplateDollar literal "${" mode template pushMode interp;
+token TemplateBrace literal "{" mode template pushMode interp;
+token TemplateEscape pattern "\\\\[\\s\\S]" mode template;
+token TemplateText pattern "(?:[^`{@$\\\\]|[@$](?!\\{))+" mode template;
+
+// -- words -------------------------------------------------------------------
+
+// Keyword-ish literals defer to `Word`, so `nullable` is a word and `null` is not.
+token True literal "true" mode default mode interp longerAlt Word;
+token False literal "false" mode default mode interp longerAlt Word;
+token Null literal "null" mode default mode interp longerAlt Word;
+token Undefined literal "undefined" mode default mode interp longerAlt Word;
+token Infinity literal "Infinity" mode default mode interp longerAlt Word;
+token Fork literal "fork" mode default mode interp longerAlt Word;
+
+token Group literal "@group" mode default mode interp;
+token Step literal "@step" mode default mode interp;
+
+// `@`/`$` roots, and the segments that follow one. A segment carries its own
+// leading dot so the number/path ambiguity never reaches the parser.
+token At literal "@" mode default mode interp;
+token Dollar literal "$" mode default mode interp;
+token PathSegment pattern "\\.[A-Za-z0-9_^][A-Za-z0-9_^-]*" mode default mode interp;
+
+// Peggy's Identifier: may start with a digit, may contain dashes.
+token Word pattern "[A-Za-z0-9_^][A-Za-z0-9_^-]*" mode default mode interp;
+
+// -- punctuation -------------------------------------------------------------
+// Longest first: `>>` before `>=` before `>`, and so on.
+
+token ShiftRight literal ">>";
+token ShiftLeft literal "<<";
+token Spread literal "..." mode default mode interp;
+token Dot literal "." mode default mode interp;
+
+token Coalesce literal "??" mode default mode interp;
+token Or literal "||" mode default mode interp;
+token And literal "&&" mode default mode interp;
+token StrictNotEqual literal "!==" mode default mode interp;
+token NotEqual literal "!=" mode default mode interp;
+token StrictEqual literal "===" mode default mode interp;
+token Equal literal "==" mode default mode interp;
+token LessEqual literal "<=" mode default mode interp;
+token GreaterEqual literal ">=" mode default mode interp;
+token Less literal "<" mode default mode interp;
+token Greater literal ">" mode default mode interp;
+token Power literal "**" mode default mode interp;
+token Plus literal "+" mode default mode interp;
+token Minus literal "-" mode default mode interp;
+token Star literal "*" mode default mode interp;
+token Slash literal "/" mode default mode interp;
+token Percent literal "%" mode default mode interp;
+token Bang literal "!" mode default mode interp;
+token Hash literal "#" mode default mode interp;
+
+token LParen literal "(" mode default mode interp;
+token RParen literal ")" mode default mode interp;
+token LBrace literal "{" mode default mode interp pushMode interp;
+token RBrace literal "}" mode interp popMode;
+token LBracket literal "[" mode default mode interp;
+token RBracket literal "]" mode default mode interp;
+token Comma literal "," mode default mode interp;
+token Colon literal ":" mode default mode interp;
+
+// -- documents ---------------------------------------------------------------
+
+rule Document = seq(
+  subrule(Skip),
+  label(blocks, many(subrule(Block))),
+  action({"dsl.document":{"val":"blocks"}})
+);
+
+// Optional newlines and delimiters between things.
+rule Skip = as(many(alt(consume(Newline), consume(Semi))), null);
+
+rule Block = alt(subrule(Definition), subrule(StreamBlock));
+
+rule StreamBlock = seq(
+  label(ops, subrule(Operations)),
+  subrule(Skip),
+  action({"dsl.streamBlock":{"val":"ops"}})
+);
+
+rule Definition = alt(
+  seq(
+    label(name, subrule(WordValue)), consume(Colon),
+    label(ops, subrule(Operations)), subrule(Skip),
+    action({"dsl.namedStream":[{"val":"name"},{"val":"ops"}]})
+  ),
+  seq(
+    label(source, subrule(Expression)), consume(Colon),
+    label(ops, subrule(Operations)), subrule(Skip),
+    action({"dsl.sourceStream":[{"val":"source"},{"val":"ops"}]})
+  )
+);
+
+// An operation list runs until something that starts a new definition, which is
+// `<expression> :` — the lookahead Peggy spelled `!OperationTerminator`.
+//
+// The delimiter is optional because Peggy's `OperationDelimiter` accepted a bare
+// space as well as `;` and newlines, and this lexer skips spaces. Juxtaposition
+// is safe: an operation must begin with a function name, so an expression can
+// never be mistaken for the start of the next operation.
+rule Operations = seq(
+  // Peggy allowed optional whitespace before the first operation, so a
+  // definition may put its body on the next line: `main:` ⏎ `  map @`.
+  subrule(Nl),
+  label(head, subrule(OperationLike)),
+  label(tail, many(seq(
+    option(subrule(Delimiter)),
+    negLookahead(subrule(DefinitionAhead)),
+    label(op, subrule(OperationLike)),
+    action({"val":"op"})
+  ))),
+  action({"dsl.list":[{"val":"head"},{"val":"tail"}]})
+);
+
+rule DefinitionAhead = alt(
+  seq(subrule(WordValue), consume(Colon)),
+  seq(subrule(Expression), consume(Colon))
+);
+
+rule Delimiter = as(many1(alt(consume(Newline), consume(Semi))), null);
+
+rule OperationLike = alt(subrule(ForkOp), subrule(SplitOp), subrule(Operation));
+
+// The operands may start on the next line: Peggy separated an operator from its
+// operands with *required whitespace*, and that includes newlines. A bare word
+// is not an expression, so `map` followed by `filter @.a` still reads as two
+// operations rather than one with an operand.
+rule Operation = seq(
+  label(op, subrule(Operator)),
+  label(exps, option(seq(subrule(Nl), label(e, subrule(Operands)), action({"val":"e"})))),
+  action({"dsl.operation":[{"val":"op"},{"val":"exps"}]})
+);
+
+rule Operator = alt(
+  seq(consume(Hash), label(id, subrule(FuncName)), action({"cat":["#",{"val":"id"}]})),
+  seq(consume(Bang), label(id, subrule(FuncName)), action({"cat":["!",{"val":"id"}]})),
+  subrule(FuncName)
+);
+
+rule Operands = seq(
+  label(head, subrule(Expression)),
+  label(tail, many(seq(
+    subrule(Nl), consume(Comma), subrule(Nl),
+    label(exp, subrule(Expression)),
+    action({"val":"exp"})
+  ))),
+  action({"dsl.list":[{"val":"head"},{"val":"tail"}]})
+);
+
+rule SplitOp = seq(
+  label(concurrency, option(subrule(IntegerValue))),
+  consume(ShiftRight),
+  label(doc, subrule(Document)),
+  consume(ShiftLeft),
+  action({"dsl.split":[{"val":"concurrency"},{"val":"doc"}]})
+);
+
+rule ForkOp = seq(
+  consume(Fork),
+  label(type, option(subrule(WordValue))),
+  subrule(Nl), consume(ShiftRight),
+  label(body, many1(subrule(ForkArm))),
+  subrule(Nl), consume(ShiftLeft),
+  action({"dsl.fork":[{"val":"type"},{"val":"body"}]})
+);
+
+rule ForkArm = seq(
+  subrule(Nl), consume(LParen),
+  label(doc, subrule(Document)),
+  consume(RParen),
+  action({"val":"doc"})
+);
+
+// -- expressions -------------------------------------------------------------
+
+// Newlines that carry no meaning, which is everywhere inside an expression.
+rule Nl = as(many(consume(Newline)), null);
+
+rule Expression = subrule(Coalescing);
+
+rule Coalescing = infixLeft(subrule(Disjunction), seq(subrule(Nl), label(t, consume(Coalesce)), subrule(Nl), action({"val":"t"})), action({"dsl.binary":[{"val":["op","image"]},{"val":"left"},{"val":"right"}]}));
+rule Disjunction = infixLeft(subrule(Conjunction), seq(subrule(Nl), label(t, consume(Or)), subrule(Nl), action({"val":"t"})), action({"dsl.binary":[{"val":["op","image"]},{"val":"left"},{"val":"right"}]}));
+rule Conjunction = infixLeft(subrule(Equality), seq(subrule(Nl), label(t, consume(And)), subrule(Nl), action({"val":"t"})), action({"dsl.binary":[{"val":["op","image"]},{"val":"left"},{"val":"right"}]}));
+
+rule Equality = infixLeft(
+  subrule(Relational),
+  seq(subrule(Nl), label(t, alt(consume(StrictNotEqual), consume(NotEqual), consume(StrictEqual), consume(Equal))), subrule(Nl), action({"val":"t"})),
+  action({"dsl.binary":[{"val":["op","image"]},{"val":"left"},{"val":"right"}]})
+);
+
+rule Relational = infixLeft(
+  subrule(Additive),
+  seq(subrule(Nl), label(t, alt(consume(LessEqual), consume(Less), consume(GreaterEqual), consume(Greater))), subrule(Nl), action({"val":"t"})),
+  action({"dsl.binary":[{"val":["op","image"]},{"val":"left"},{"val":"right"}]})
+);
+
+rule Additive = infixLeft(
+  subrule(Modulo),
+  seq(subrule(Nl), label(t, alt(consume(Plus), consume(Minus))), subrule(Nl), action({"val":"t"})),
+  action({"dsl.binary":[{"val":["op","image"]},{"val":"left"},{"val":"right"}]})
+);
+
+rule Modulo = infixLeft(subrule(Multiplicative), seq(subrule(Nl), label(t, consume(Percent)), subrule(Nl), action({"val":"t"})), action({"dsl.binary":[{"val":["op","image"]},{"val":"left"},{"val":"right"}]}));
+
+rule Multiplicative = infixLeft(
+  subrule(Exponent),
+  seq(subrule(Nl), label(t, alt(consume(Star), consume(Slash))), subrule(Nl), action({"val":"t"})),
+  action({"dsl.binary":[{"val":["op","image"]},{"val":"left"},{"val":"right"}]})
+);
+
+rule Exponent = infixLeft(subrule(Unary), seq(subrule(Nl), label(t, consume(Power)), subrule(Nl), action({"val":"t"})), action({"dsl.binary":[{"val":["op","image"]},{"val":"left"},{"val":"right"}]}));
+
+rule Unary = prefix(
+  alt(consume(Bang), consume(Plus), consume(Minus)),
+  subrule(Primary),
+  action({"obj":[{"val":["op","image"]},{"val":"operand"}]})
+);
+
+rule Primary = alt(subrule(Grouped), subrule(NonArithmetic));
+
+rule Grouped = seq(
+  consume(LParen), subrule(Nl), label(exp, subrule(Expression)), subrule(Nl), consume(RParen),
+  action({"val":"exp"})
+);
+
+rule NonArithmetic = alt(
+  subrule(ObjectLiteral),
+  subrule(ArrayLiteral),
+  subrule(BooleanLiteral),
+  subrule(GroupLiteral),
+  subrule(StepLiteral),
+  subrule(TimeLiteral),
+  subrule(NumberLiteral),
+  subrule(VarRef),
+  subrule(ContextRef),
+  subrule(StringLiteral),
+  subrule(FunctionCall),
+  subrule(InfinityLiteral),
+  subrule(NullLiteral),
+  subrule(UndefinedLiteral)
+);
+
+rule BooleanLiteral = alt(
+  as(consume(True), action(true)),
+  as(consume(False), action(false))
+);
+rule NullLiteral = as(consume(Null), null);
+rule UndefinedLiteral = as(consume(Undefined), action({"dsl.undefined":[]}));
+rule InfinityLiteral = as(consume(Infinity), action({"dsl.infinity":[]}));
+rule GroupLiteral = as(consume(Group), action({"dsl.marker":"@group"}));
+rule StepLiteral = as(consume(Step), action({"dsl.marker":"@step"}));
+
+rule NumberLiteral = as(consume(Number), action({"dsl.number":{"val":"image"}}));
+rule TimeLiteral = as(consume(Time), action({"dsl.time":{"val":"image"}}));
+
+rule StringLiteral = alt(
+  as(consume(DoubleString), action({"dsl.doubleString":{"val":"image"}})),
+  as(consume(SingleString), action({"dsl.singleString":{"val":"image"}})),
+  subrule(TemplateLiteral)
+);
+
+rule TemplateLiteral = seq(
+  consume(Backtick),
+  label(parts, many(subrule(TemplatePart))),
+  consume(TemplateEnd),
+  action({"dsl.template":{"val":"parts"}})
+);
+
+rule TemplatePart = alt(
+  as(consume(TemplateText), action({"val":"image"})),
+  as(consume(TemplateEscape), action({"dsl.templateEscape":{"val":"image"}})),
+  seq(consume(TemplateAt), label(p, subrule(BarePath)), consume(RBrace), action({"dsl.varRef":{"val":"p"}})),
+  seq(consume(TemplateDollar), label(p, subrule(BarePath)), consume(RBrace), action({"dsl.contextRef":{"val":"p"}})),
+  seq(consume(TemplateBrace), subrule(Nl), label(e, subrule(Expression)), subrule(Nl), consume(RBrace), action({"val":"e"}))
+);
+
+// A member path with no leading dot, which is what an interpolation carries.
+rule BarePath = seq(
+  label(head, subrule(WordValue)),
+  label(tail, option(subrule(MemberPath))),
+  action({"dsl.barePath":[{"val":"head"},{"val":"tail"}]})
+);
+
+// -- references --------------------------------------------------------------
+
+rule VarRef = seq(
+  consume(At),
+  label(path, option(subrule(MemberPath))),
+  action({"dsl.varRef":{"val":"path"}})
+);
+
+rule ContextRef = seq(
+  consume(Dollar),
+  label(path, option(subrule(MemberPath))),
+  action({"dsl.contextRef":{"val":"path"}})
+);
+
+rule MemberPath = many1(alt(
+  as(consume(PathSegment), action({"dsl.segment":{"val":"image"}})),
+  seq(consume(Dot), consume(LBracket), label(e, subrule(Expression)), consume(RBracket), action({"dsl.dynamic":{"val":"e"}}))
+));
+
+// -- calls -------------------------------------------------------------------
+
+rule FunctionCall = seq(
+  label(id, subrule(FuncName)),
+  consume(LParen), subrule(Nl),
+  label(args, subrule(FunctionArgs)),
+  subrule(Nl), consume(RParen),
+  label(tail, option(subrule(MemberPath))),
+  action({"dsl.call":[{"val":"id"},{"val":"args"},{"val":"tail"}]})
+);
+
+// Peggy's FuncIdentifier allows dots inside the name; the lexer cannot, because
+// dotted runs are member paths everywhere else. The parser reassembles it.
+rule FuncName = seq(
+  label(head, subrule(WordValue)),
+  label(tail, many(as(consume(PathSegment), action({"val":"image"})))),
+  action({"dsl.funcName":[{"val":"head"},{"val":"tail"}]})
+);
+
+rule FunctionArgs = alt(
+  seq(
+    label(head, subrule(Expression)),
+    label(tail, many(seq(subrule(Nl), consume(Comma), subrule(Nl), label(e, subrule(Expression)), action({"val":"e"})))),
+    subrule(Nl), option(consume(Comma)),
+    action({"dsl.list":[{"val":"head"},{"val":"tail"}]})
+  ),
+  as(subrule(Nl), action({"dsl.empty":[]}))
+);
+
+// -- object and array literals ----------------------------------------------
+
+rule ObjectLiteral = seq(
+  consume(LBrace), subrule(Nl),
+  label(entries, many(subrule(ObjectEntry))),
+  subrule(Nl), consume(RBrace),
+  action({"dsl.object":{"val":"entries"}})
+);
+
+rule ObjectEntry = seq(
+  subrule(Nl),
+  label(entry, alt(
+    seq(consume(Spread), subrule(Nl), label(e, subrule(Expression)), action({"dsl.spread":{"val":"e"}})),
+    seq(label(k, subrule(ObjectKey)), subrule(Nl), consume(Colon), subrule(Nl), label(v, subrule(Expression)), action({"dsl.pair":[{"val":"k"},{"val":"v"}]})),
+    seq(label(v, subrule(Expression)), action({"dsl.shorthand":{"val":"v"}}))
+  )),
+  subrule(Nl), option(consume(Comma)), subrule(Nl),
+  action({"val":"entry"})
+);
+
+rule ObjectKey = alt(subrule(Expression), subrule(WordValue));
+
+rule ArrayLiteral = seq(
+  consume(LBracket), subrule(Nl),
+  label(entries, many(seq(
+    subrule(Nl), label(e, subrule(Expression)), subrule(Nl), option(consume(Comma)), subrule(Nl),
+    action({"val":"e"})
+  ))),
+  subrule(Nl), consume(RBracket),
+  action({"dsl.array":{"val":"entries"}})
+);
+
+// -- leaves ------------------------------------------------------------------
+
+rule WordValue = as(alt(
+  consume(Word), consume(True), consume(False), consume(Null),
+  consume(Undefined), consume(Infinity), consume(Fork)
+), action({"val":"image"}));
+
+rule IntegerValue = as(consume(Number), action({"dsl.number":{"val":"image"}}));
+
+// -- semantics ---------------------------------------------------------------
+
+methods {
+  /** Peggy folded arithmetic left and renamed two operators. */
+  const BINARY = { '||': 'or', '&&': 'and' }
+
+  /** Marks a `[expr]` path segment, which is a lookup rather than a name. */
+  const DYNAMIC = Symbol('dynamic')
+  const isDynamic = (segment) => segment && typeof segment === 'object' && segment[DYNAMIC]
+
+  /**
+   * Builds the reference for a member path.
+   *
+   * Peggy folded every segment into one `val` path, which is wrong the moment a
+   * segment is computed: `@.[1].[2]` came out as `{val: [1, 2]}` and `@.[@.x]`
+   * as `{val: {val: 'x'}}` — a path with an expression inside it, which `val`
+   * cannot evaluate. A bracket segment is now a `get` on whatever precedes it,
+   * so `@.[1].[2]` is `get(@.[1], 2)`, as it always should have been.
+   *
+   * The first bracket is the exception: with nothing before it and a literal
+   * inside, it is just a key, and `@.[1]` stays `{val: 1}`.
+   */
+  function getVar (path) {
+    let upCount = 0
+    while (path[0] === '^') {
+      path.shift()
+      upCount += 1
+    }
+
+    const plain = []
+    let current = null
+
+    const materialize = () => {
+      if (current !== null) return current
+      if (upCount && plain.length === 0) return { val: [[upCount]] }
+      if (upCount) return { val: [[upCount], ...plain] }
+      if (plain.length === 1) return { val: plain[0] }
+      return { val: plain }
+    }
+
+    for (const segment of path) {
+      if (!isDynamic(segment)) {
+        if (current === null) plain.push(segment)
+        else current = { get: [current, segment] }
+        continue
+      }
+      const expression = segment.expression
+      const first = current === null && plain.length === 0 && upCount === 0
+      // A literal key in first position is just a key; anything else is a lookup.
+      if (first && (expression === null || typeof expression !== 'object')) {
+        plain.push(expression)
+        continue
+      }
+      current = { get: [materialize(), expression] }
+    }
+
+    return materialize()
+  }
+
+  function joinStrings (acc, current) {
+    if (!acc[acc.length - 1]) return [current]
+    if (typeof current === 'object') return [...acc, current]
+    if (typeof acc[acc.length - 1] === 'string') acc[acc.length - 1] += current
+    else acc.push(current)
+    return acc
+  }
+
+  /** Finds the single variable reference inside a shorthand object entry. */
+  function recurseObject (obj) {
+    if (Array.isArray(obj)) return obj.map(recurseObject).flat().filter(i => i)
+    if (obj && typeof obj === 'object') {
+      const key = Object.keys(obj)[0]
+      if (key === 'val' || key === 'var' || key === 'context') return [obj]
+      return [recurseObject(obj[key])].flat()
+    }
+    return null
+  }
+
+  const helpers = {
+    list: ([head, tail]) => [head, ...tail],
+    empty: () => [],
+    undefined: () => undefined,
+    infinity: () => Infinity,
+    marker: (name) => ({ [name]: undefined }),
+
+    number: (image) => Number(image),
+    time: (image) => {
+      const units = { ms: 1, s: 1000, m: 60000, h: 3600000, d: 86400000, w: 604800000, y: 31536000000 }
+      const match = image.match(/^(.*?)(ms|s|m|h|d|w|y)$/)
+      return Number(match[1]) * units[match[2]]
+    },
+
+    doubleString: (image) => image.slice(1, -1).replace(/\\"/g, '"'),
+    singleString: (image) => image.slice(1, -1).replace(/\\'/g, "'"),
+
+    segment: (image) => image.slice(1),
+    dynamic: (expression) => ({ [DYNAMIC]: true, expression }),
+    barePath: ([head, tail]) => [head, ...(tail || [])],
+
+    // Peggy yielded template contents one character at a time and merged the
+    // runs afterwards; this yields whole runs, and the merge is the same.
+    template: (parts) => ({ cat: ['', ...parts.reduce(joinStrings, [])] }),
+    // Only these four are escapes. Anything else was two ordinary characters to
+    // the scannerless grammar — a backslash, then whatever followed it.
+    templateEscape: (image) => '`{$@'.includes(image[1]) ? image[1] : image,
+
+    funcName: ([head, tail]) => head + tail.join(''),
+
+    binary: ([op, left, right]) => ({ [BINARY[op] || op]: [left, right] }),
+
+    varRef: (path) => getVar((path || []).slice()),
+    contextRef: (path) => {
+      if (!path) return { context: '' }
+      const reference = getVar(path.slice())
+      // A plain path becomes a context path; a computed one keeps its `get`,
+      // rooted at the context rather than the value.
+      if ('val' in reference) return { context: reference.val }
+      return reference
+    },
+
+    call: ([id, args, tail]) => {
+      let result = { [id]: args.length <= 1 ? args[0] : args }
+      // A trailing member path is already a chain of `get`s, so a bracket
+      // segment only needs unwrapping — the shape is the same either way.
+      for (let i = (tail || []).length - 1; i >= 0; i--) {
+        const segment = tail[i]
+        result = { get: [result, isDynamic(segment) ? segment.expression : segment] }
+      }
+      return result
+    },
+
+    array: (entries) => ({ list: entries }),
+
+    pair: ([key, value]) => [key, value],
+    spread: (expression) => ({ merge: expression }),
+    shorthand: (value) => {
+      const result = recurseObject(value)
+      if (!result) throw new Error('Expression in object does not contain a single reference to a variable.')
+      if (result.length !== 1) {
+        throw new Error('Expression in object does not contain a single reference to a variable. (' +
+          result.map(i => i.val || i.var || i.context).join(' & ') + ' referenced)')
+      }
+      const first = result[0]
+      const source = first.val || result.val || (first.var || result.var || first.context || result.context).split('.')
+      return [[].concat(source).pop(), value]
+    },
+
+    object: (entries) => {
+      const arr = entries.flat()
+      if (!arr.some(i => i && i.merge)) return { obj: arr }
+      const objs = []
+      let current = { obj: [] }
+      for (const i of arr) {
+        if (i && i.merge) {
+          if (current.obj.length) objs.push(current)
+          objs.push(i.merge)
+          current = { obj: [] }
+        } else current.obj.push(i)
+      }
+      if (current.obj.length) objs.push(current)
+      return { combine: objs }
+    },
+
+    operation: ([operator, expressions]) => ({ operator, expressions: expressions || [] }),
+    split: ([concurrency, doc]) => concurrency === null ? [{ split: doc }] : [{ split: doc, concurrency }],
+    fork: ([type, body]) => ({ fork: body, type: type || 'merge' }),
+
+    streamBlock: (operations) => {
+      const cleaned = operations.flat().filter(x => x && (!Array.isArray(x) || x.length > 0))
+      return cleaned.length ? [{ type: 'stream', operations: cleaned }] : []
+    },
+    namedStream: ([name, operations]) => [{ type: 'stream', name, operations: operations.flat() }],
+    sourceStream: ([expression, operations]) => [{ type: 'source', expression, operations: operations.flat() }],
+    document: (blocks) => blocks.flat()
+  }
+
+  export default Object.fromEntries(
+    Object.entries(helpers).map(([name, method]) => [`dsl.${name}`, { method, optimizeUnary: true }])
+  )
+}

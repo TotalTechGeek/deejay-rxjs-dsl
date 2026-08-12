@@ -3,4 +3,7 @@ node_modules/
 dist/
 bench/
 parser/dsl.js
-.idea
+.ideacorpus/scripts.json
+parser/dsl.gram.js
+parser/dsl.expression.js
+corpus

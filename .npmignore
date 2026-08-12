@@ -1,2 +1,7 @@
 .vscode/
 node_modules/
+corpus/
+# Build-time only: the Peggy grammar and its generated parser are kept as the
+# differential oracle for corpus/compare.js, not shipped.
+parser/grammar.pegjs
+parser/dsl.js

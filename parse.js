@@ -1,4 +1,4 @@
-import { parse as parsePeg } from './parser/dsl.js'
+import { parseWithRule } from './parser/dsl.gram.js'
 
 class ParseError extends Error {
   constructor (start, end, expected, found, script, message) {
@@ -17,14 +17,42 @@ class ParseError extends Error {
 }
 
 /**
-  * Parses the instructions and attempts to provide decent feedback if it fails.
-  * @param {string} script
-  * @param {{ startRule: string }} options
-  */
+ * Grammatik reports a failure as a token plus the token types that would have
+ * been accepted; the shape this module has always thrown is Peggy's, so the two
+ * are translated here rather than at every call site.
+ */
+function locate (error, script) {
+  const token = error.token
+  if (token) {
+    return {
+      start: { offset: token.start, line: token.line, column: token.col },
+      end: { offset: token.end, line: token.line, column: token.col + token.image.length },
+      found: token.image
+    }
+  }
+  // End of input, or a lexer failure, which carries its position directly.
+  const offset = typeof error.offset === 'number' ? error.offset : script.length
+  const before = script.slice(0, offset)
+  const line = before.split('\n').length
+  const column = offset - before.lastIndexOf('\n')
+  const position = { offset, line, column }
+  return { start: position, end: { ...position }, found: script[offset] ?? null }
+}
+
+/**
+ * Parses the instructions and attempts to provide decent feedback if it fails.
+ * @param {string} script
+ * @param {{ startRule: string }} options
+ */
 export function parse (script, { startRule }) {
   try {
-    return parsePeg(script, { startRule })
+    return parseWithRule(script, { startRule })
   } catch (err) {
-    throw new ParseError(err.location.start, err.location.end, err.expected, err.found, script, err.message)
+    if (!err || (err.name !== 'ParseError' && err.name !== 'LexError')) throw err
+    const { start, end, found } = locate(err, script)
+    // `expected` is a list of token names; the old shape wrapped each in an
+    // object with `parts` or `text`, and `expectedSymbols` reads either.
+    const expected = (err.expected || []).map((name) => ({ text: name }))
+    throw new ParseError(start, end, expected, found, script, err.message)
   }
 }

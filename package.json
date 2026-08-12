@@ -1,6 +1,6 @@
 {
   "name": "deejay-rxjs-dsl",
-  "version": "4.0.9",
+  "version": "4.0.10",
   "main": "index.js",
   "license": "MIT",
   "scripts": {
@@ -8,12 +8,15 @@
     "build": "npm run generate:parser && run-script-os",
     "build:win32": "rm -rf dist && rollup index.js --config cjs.config.js && rollup index.js --config esm.config.js && echo { \"type\": \"module\" } > dist/esm/package.json && echo { \"type\": \"commonjs\" } > dist/cjs/package.json && cd dist && exitzero standard --fix */*.js && tsc ../index.js --declaration --allowJs --emitDeclarationOnly --target ESNext --moduleResolution node",
     "build:default": "rm -rf dist && rollup index.js --config cjs.config.js && rollup index.js --config esm.config.js && echo '{ \"type\": \"module\" }' > dist/esm/package.json && echo '{ \"type\": \"commonjs\" }' > dist/cjs/package.json && cd dist && exitzero standard --fix */*.js && tsc ../index.js --declaration --allowJs --emitDeclarationOnly --target ESNext --moduleResolution node",
-    "generate:parser": "peggy --allowed-start-rules Document,Expression --cache --format es -o parser/dsl.js parser/grammar.pegjs && cd parser && exitzero standard --fix *.js"
+    "generate:parser": "node parser/generate.js",
+    "generate:oracle": "peggy --allowed-start-rules Document,Expression --cache --format es -o parser/dsl.js parser/grammar.pegjs",
+    "test:corpus": "npm run generate:parser && node corpus/compare.js"
   },
   "dependencies": {
     "date-fns": "^2.28.0",
     "expiry-map": "^2.0.0",
-    "json-logic-engine": "^5.0.3",
+    "grammatik": "^0.1.0",
+    "json-logic-engine": "^5.0.7",
     "json-power-query": "^1.1.21",
     "lodash.throttle": "^4.1.1",
     "ramda": "^0.28.0",
