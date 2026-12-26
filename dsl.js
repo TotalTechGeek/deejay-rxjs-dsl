@@ -108,7 +108,9 @@ function buildOperator (name, expressions, { n = 1, eval: evaluate = false, engi
   return operatorFunc((...args) => logic(args), ...expressions)
 }
 
-const defaultEngine = setupEngine(new LogicEngine())
+// Pipelines work on as much data as the stream gives them, so the engine's limits are off. Pass an `engine` of your own
+// to set some.
+const defaultEngine = setupEngine(new LogicEngine(undefined, { maxArrayLength: Infinity, maxStringLength: Infinity, maxIterations: Infinity, maxRuleDepth: Infinity }))
 
 function parseExpressions (operator, expressions, { substitutions, engine, additionalOperators, step }) {
   expressions = ensureDefaults(operator, expressions, { ...additionalOperators, ...operators })

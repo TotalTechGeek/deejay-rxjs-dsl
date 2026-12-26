@@ -927,6 +927,11 @@ json-logic-engine@^3.0.2:
   resolved "https://registry.npmjs.org/json-logic-engine/-/json-logic-engine-3.0.2.tgz"
   integrity sha512-PYk9/T/wXSOMy86Wor/L12hF3Z4UiO0ooJi7AezLGUS0UoviFIItO9rBEP4xDhRiImlFlJ5prb/9pUZNZ1+0NA==
 
+json-logic-engine@^5.0.11:
+  version "5.0.11"
+  resolved "https://registry.yarnpkg.com/json-logic-engine/-/json-logic-engine-5.0.11.tgz#67f3697b1a9a7daec7d028bc09d97e6e551f9a7c"
+  integrity sha512-hX+W32Ze70ZkfDIONaTxHioVgkeMWBFa8/yun99YBgL+cDxmE/611t6FCkLjviFlczEfc0QPE+utBu7u241uNA==
+
 json-logic-engine@^5.0.7:
   version "5.0.7"
   resolved "https://registry.npmjs.org/json-logic-engine/-/json-logic-engine-5.0.7.tgz"
